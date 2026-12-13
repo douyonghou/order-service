@@ -114,32 +114,47 @@ docker run -d --name order-api  --network order-net -p 18080:18080 \
 坑：本机 `buildx` 缺失，`docker build` 会报 `BuildKit is enabled but the buildx component is missing`，
 用 `DOCKER_BUILDKIT=0 docker build ...` 走经典构建器。
 
-## Kubernetes 形态（kind）
+## Kubernetes 形态
+
+两条路，按需要选：
+
+**A. 部署到已有的 kubeadm 集群（推荐，默认 kubeconfig）**
 
 ```bash
-bash deploy/k8s/up.sh          # 建集群 order-lab + 构建 + 导入镜像 + apply + 等待就绪
-bash deploy/k8s/drill.sh       # 演练：12 并发打真实连接池
+bash deploy/k8s/up-cluster.sh      # 构建 → push 到本地 registry → apply → 等就绪 → 探活
+kubectl -n order-lab get pods
 ```
 
-自带 kind 配置把 NodePort 映射到宿主，端口与另两种形态一致（18080 / 18081），
-所以三种形态的巡检配置只差采集来源。
+镜像走本地 registry `localhost:5000`（集群 containerd 已按这条路拉镜像），
+`30080` 被 agentmesh 的 incident-web 占用，order-api/stub 用 `30180 / 30181`。
+集群没有持久卷时 Postgres 用 emptyDir，属于验证用途。
+
+**B. 自带 kind 集群（仅在没有可用集群时）**
+
+```bash
+bash deploy/k8s/up.sh              # 建 order-lab(kind) → 构建 → 导入镜像 → apply
+KUBECONFIG=$HOME/.kube-order-lab/config kubectl -n order-lab get pods
+```
+
+两种路的端口语义一致：`order-api` 和 `payment-stub` 对外都是 HTTP，
+所以本地 / Docker / K8s 三形态的巡检配置只差"日志从哪采"。
 
 | 项 | 取值 |
 |---|---|
-| 集群 | kind `order-lab`（kindest/node v1.31.0，单 control-plane） |
-| kubeconfig | `~/.kube-order-lab/config`（`~/.kube` 属主是 root，不能复用） |
-| 存储 | Postgres 16-alpine，`order-api` 2 副本，池 2+2 |
+| 命名空间 | `order-lab` |
+| 副本 | `order-api` 2、`payment-stub` 1、`postgres` 1 |
+| 连接池 | Postgres 真实池 2+2，`DB_POOL_TIMEOUT=3` |
 | 探针 | liveness `/healthz`、readiness `/readyz`，`wait-postgres` initContainer 先等库就绪 |
 
-已知环境坑（都在脚本里处理了）：
+已知环境坑（脚本里都处理了）：
 
-- kind 默认节点镜像走 Docker Hub 拉不动 → 节点镜像钉成 `kindest/node:v1.31.0` 并从镜像站预拉。
-- `kind load docker-image` 对多平台镜像会报 `content digest ... not found` → 回退成
-  "剥掉 index.json 再用 `ctr images import`" 的导入方式。
-- k8s 没有 `depends_on` → 靠 initContainer 等 Postgres 可连，否则 Pod 会因
-  `ConnectionRefused` 反复重启（在此之前实测重启计数 2 次）。
-- 故障开关是**进程内存态**：多副本时只会命中被调到的那个 Pod，演练前先缩到 1 副本，
-  `drill.sh` 已自动处理并在结束时恢复副本数。
+- k8s 没有 `depends_on` → initContainer 等 Postgres 可连，否则 Pod 因
+  `ConnectionRefused` 反复重启（实测未加时重启 2 次）。
+- `30080` 被其它服务占用 → 用 `30180/30181`，可用 `NODEPORT_API/NODEPORT_STUB` 覆盖。
+- 故障开关是**进程内存态**：多副本时只命中被调到的那个 Pod，演练前先缩到 1 副本
+  （`drill.sh` 自动处理并恢复）。
+- 若走 kind：默认节点镜像拉不动 → 钉 `kindest/node:v1.31.0`；`kind load` 对多平台镜像报
+  `content digest not found` → 回退成剥掉 index.json 的 `ctr images import`。
 
 ## 配置
 

@@ -94,6 +94,53 @@ PAY_TIMEOUT=1 bash deploy/run-local.sh
 # → 返回 504，日志 ERROR event=payment_timeout ... err=ReadTimeout
 ```
 
+## Docker 形态
+
+```bash
+# 一键构建 api / stub 两个 target（同一 Dockerfile）
+docker build --target api  -t order-service:0.3.0-api  .
+docker build --target stub -t order-service:0.3.0-stub .
+
+docker run -d --name order-stub --network order-net -p 18081:18081 order-service:0.3.0-stub
+docker run -d --name order-api  --network order-net -p 18080:18080 \
+  -e PAY_URL=http://order-stub:18081/pay -e DB_POOL_SIZE=2 -e DB_MAX_OVERFLOW=2 \
+  order-service:0.3.0-api
+```
+
+或直接 `docker compose up -d`（`--profile pg` 会额外起 Postgres，走真实连接池）。
+容器以 uid 10001 非 root 运行；日志只走 stdout，用 `docker logs order-api` 采集，
+访问日志/错误日志和本地形态完全一致，巡检换采集方式即可。
+
+坑：本机 `buildx` 缺失，`docker build` 会报 `BuildKit is enabled but the buildx component is missing`，
+用 `DOCKER_BUILDKIT=0 docker build ...` 走经典构建器。
+
+## Kubernetes 形态（kind）
+
+```bash
+bash deploy/k8s/up.sh          # 建集群 order-lab + 构建 + 导入镜像 + apply + 等待就绪
+bash deploy/k8s/drill.sh       # 演练：12 并发打真实连接池
+```
+
+自带 kind 配置把 NodePort 映射到宿主，端口与另两种形态一致（18080 / 18081），
+所以三种形态的巡检配置只差采集来源。
+
+| 项 | 取值 |
+|---|---|
+| 集群 | kind `order-lab`（kindest/node v1.31.0，单 control-plane） |
+| kubeconfig | `~/.kube-order-lab/config`（`~/.kube` 属主是 root，不能复用） |
+| 存储 | Postgres 16-alpine，`order-api` 2 副本，池 2+2 |
+| 探针 | liveness `/healthz`、readiness `/readyz`，`wait-postgres` initContainer 先等库就绪 |
+
+已知环境坑（都在脚本里处理了）：
+
+- kind 默认节点镜像走 Docker Hub 拉不动 → 节点镜像钉成 `kindest/node:v1.31.0` 并从镜像站预拉。
+- `kind load docker-image` 对多平台镜像会报 `content digest ... not found` → 回退成
+  "剥掉 index.json 再用 `ctr images import`" 的导入方式。
+- k8s 没有 `depends_on` → 靠 initContainer 等 Postgres 可连，否则 Pod 会因
+  `ConnectionRefused` 反复重启（在此之前实测重启计数 2 次）。
+- 故障开关是**进程内存态**：多副本时只会命中被调到的那个 Pod，演练前先缩到 1 副本，
+  `drill.sh` 已自动处理并在结束时恢复副本数。
+
 ## 配置
 
 全部走环境变量，见 `deploy/env.example`。关键项：
@@ -137,14 +184,15 @@ $HOME/miniconda3/envs/aeon-operator-env/bin/python -m pytest
 
 - **sqlite 模式不适合并发写**：SQLite 是全局写锁，高并发下仍可能抛 `database is locked`
   （已加 `PRAGMA busy_timeout=8000`，12 并发压测残留约 1 例）。
-  连接池耗尽与行锁争用的**权威验证在 Postgres 模式**（P3）；sqlite 下的池超时带
+  连接池耗尽与行锁争用的**权威验证在 Postgres 模式**；sqlite 下的池超时带
   `mode=simulated` 标记，不当真实结论用。
+- 故障开关不跨进程：`/admin/*` 的内存态只影响单个实例（多副本/多 Pod 场景见上文）。
 - 未接鉴权：`/admin/*` 生产必须关闭或加保护。
 
 ## 状态
 
 - [x] P0 骨架 + 下单链路 + SQLite + 结构化日志 + 健康探针 + 支付桩
 - [x] P1 故障注入（慢事务 / 持锁 / 反模式持有连接 / fail_fast）+ `/metrics` + `/admin/burst`
-- [ ] P2 Dockerfile + docker-compose
-- [ ] P3 Postgres + k8s(kind) 清单与 up.sh
+- [x] P2 Dockerfile（api/stub 双 target）+ docker-compose（含可选 Postgres）
+- [x] P3 Postgres 真实连接池 + kind 集群清单 + `up.sh` / `drill.sh`
 - [ ] P4 与 incident-api 联调，跑通 inspect → HITL → 审批 → verifier=recovered

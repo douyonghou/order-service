@@ -27,8 +27,14 @@ class AppContext:
 
 
 def build_context(engine: AsyncEngine, settings: Settings) -> AppContext:
-    store = SqlStore(engine)
     metrics = Metrics()
+    store = SqlStore(
+        engine,
+        mode=settings.pool_mode,
+        metrics=metrics,
+        pool_limit=settings.pool_size + settings.max_overflow,
+        pool_timeout=settings.pool_timeout,
+    )
     faults = Faults()
     guard = make_guard(settings, metrics)
     payment = HttpPaymentGateway(settings)

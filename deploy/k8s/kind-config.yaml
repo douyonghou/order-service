@@ -1,0 +1,16 @@
+# kind 集群：把节点上的 NodePort 映射到宿主端口，行为和本地/docker 两种形态保持一致
+# host:18080 → node:30080(order-api)、host:18081 → node:30081(payment-stub)
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: order-lab
+nodes:
+  - role: control-plane
+    # 钉死节点镜像：默认版本会去 Docker Hub 拉，本机网络拉不动
+    image: kindest/node:v1.31.0
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 18080
+        protocol: TCP
+      - containerPort: 30081
+        hostPort: 18081
+        protocol: TCP

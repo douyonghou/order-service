@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import json
+import sys
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import TimeoutError as PoolCheckoutTimeout
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from app.domain.errors import InsufficientStock, InventoryNotFound
+from app.domain.errors import InsufficientStock, InventoryNotFound, PoolTimeout
 from app.domain.models import Order, utcnow_iso
 from app.infrastructure.db import inventory, orders, outbox
+from app.logging_setup import get_logger
+
+logger = get_logger("order-svc.db")
 
 
 class SqlTransaction:
@@ -86,13 +91,43 @@ def _row_to_order(row: Any) -> Order:
 
 
 class SqlStore:
-    def __init__(self, engine: AsyncEngine) -> None:
+    def __init__(self, engine: AsyncEngine, mode: str = "sqlite", metrics=None,
+                 pool_limit: int = 0, pool_timeout: float = 0.0) -> None:
         self._engine = engine
+        self._mode = mode
+        self._metrics = metrics
+        self._pool_limit = pool_limit
+        self._pool_timeout = pool_timeout
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[SqlTransaction]:
-        async with self._engine.begin() as conn:
+        """取连接的池等待超时在这里归一到领域异常。
+
+        Postgres 下这是 SQLAlchemy 真实池抛的 TimeoutError；sqlite 走信号量闸门，
+        不会走到这里。两种模式共用同一个对外语义：429 + db_pool_timeout。
+        """
+        conn_ctx = self._engine.begin()
+        try:
+            conn = await conn_ctx.__aenter__()
+        except PoolCheckoutTimeout as exc:
+            if self._metrics:
+                self._metrics.inc("db_pool_timeouts_total", (("mode", self._mode),))
+            logger.error(
+                "event=db_pool_timeout mode=%s limit=%s wait_timeout=%ss cause=%s",
+                self._mode, self._pool_limit, self._pool_timeout,
+                str(exc).strip().splitlines()[0][:120],
+            )
+            raise PoolTimeout(
+                f"connection pool exhausted after {self._pool_timeout}s",
+                mode=self._mode, limit=self._pool_limit,
+            ) from exc
+        try:
             yield SqlTransaction(conn)
+        except BaseException:
+            await conn_ctx.__aexit__(*sys.exc_info())
+            raise
+        else:
+            await conn_ctx.__aexit__(None, None, None)
 
     async def get_order(self, order_id: str) -> Optional[Order]:
         async with self._engine.connect() as conn:

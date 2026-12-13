@@ -1,0 +1,84 @@
+# Docker 形态：一份 compose 覆盖两种情况
+#   docker compose up -d api stub            # 单机 sqlite
+#   docker compose --profile pg up -d        # 带 Postgres，真实连接池
+# 注意：api 依赖 stub 先起来，这里用 depends_on 只保证启动顺序，
+# 真正的就绪由 healthcheck + /readyz 判断（和 k8s 的探针语义一致）。
+
+services:
+  stub:
+    image: order-service:0.3.0
+    build:
+      context: .
+      target: stub
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-python:3.11-slim}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    container_name: order-payment-stub
+    ports:
+      - "18081:18081"
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:18081/healthz', timeout=2).status==200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  api:
+    image: order-service:0.3.0
+    build:
+      context: .
+      target: api
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-python:3.11-slim}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    container_name: order-api
+    ports:
+      - "18080:18080"
+    environment:
+      SERVICE_NAME: order-svc
+      DB_URL: ${DB_URL:-sqlite+aiosqlite:////data/order.db}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-5}
+      DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-3}
+      PAY_URL: http://stub:18081/pay
+      PAY_TIMEOUT: ${PAY_TIMEOUT:-3}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - order-data:/data
+    depends_on:
+      stub:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:18080/readyz', timeout=2).status==200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  # 只有 --profile pg 时才起，用来做真实连接池耗尽验证
+  postgres:
+    profiles: ["pg"]
+    image: postgres:16-alpine
+    container_name: order-pg
+    environment:
+      POSTGRES_USER: order
+      POSTGRES_PASSWORD: order
+      POSTGRES_DB: orders
+    ports:
+      - "15432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U order -d orders"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  order-data:
+  pg-data:

@@ -1,0 +1,183 @@
+# k8s 形态：Postgres 真实连接池 + 2 副本 order-api + 1 副本 payment-stub
+# 与 docker 形态的差异只在"连接池是真的"：池上限 2+2，超了由 SQLAlchemy 抛 TimeoutError，
+# 被 store 归一到 429 + ERROR event=db_pool_timeout mode=real。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: order-lab
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: order-config
+  namespace: order-lab
+data:
+  LOG_LEVEL: "INFO"
+  PAY_TIMEOUT: "3"
+  # 池故意开小，12 并发就能打满；这是演练参数不是默认值
+  DB_POOL_SIZE: "2"
+  DB_MAX_OVERFLOW: "2"
+  DB_POOL_TIMEOUT: "3"
+---
+# Postgres：单副本 + emptyDir（本环境是验证用的实验集群，不追求持久化）
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: order-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: postgres}
+  template:
+    metadata:
+      labels: {app: postgres}
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: POSTGRES_USER, value: order}
+            - {name: POSTGRES_PASSWORD, value: order}
+            - {name: POSTGRES_DB, value: orders}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec: {command: ["pg_isready", "-U", "order", "-d", "orders"]}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: order-lab
+spec:
+  selector: {app: postgres}
+  ports:
+    - {name: pg, port: 5432, targetPort: 5432}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-stub
+  namespace: order-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: payment-stub}
+  template:
+    metadata:
+      labels: {app: payment-stub}
+    spec:
+      containers:
+        - name: payment-stub
+          image: order-service:0.3.0-stub
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef: {name: order-config}
+          ports:
+            - containerPort: 18081
+          readinessProbe:
+            httpGet: {path: /healthz, port: 18081}
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: 18081}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 300m, memory: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: payment-stub
+  namespace: order-lab
+spec:
+  type: NodePort
+  selector: {app: payment-stub}
+  ports:
+    - {name: http, port: 18081, targetPort: 18081, nodePort: 30081}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-api
+  namespace: order-lab
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: order-api}
+  template:
+    metadata:
+      labels: {app: order-api}
+    spec:
+      # k8s 没有 compose 的 depends_on：先用 initContainer 等 Postgres 真的能连上，
+      # 否则应用启动时会 ConnectionRefused 直接退出，留下无意义的重启计数。
+      initContainers:
+        - name: wait-postgres
+          image: order-service:0.3.0-api
+          imagePullPolicy: IfNotPresent
+          command:
+            - python
+            - -c
+            - |
+              import socket, time, sys
+              for i in range(60):
+                  try:
+                      socket.create_connection(("postgres", 5432), timeout=2).close()
+                      print("postgres ready after %ds" % i, flush=True)
+                      sys.exit(0)
+                  except OSError:
+                      time.sleep(1)
+              print("postgres not ready in 60s", flush=True)
+              sys.exit(1)
+      containers:
+        - name: order-api
+          image: order-service:0.3.0-api
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef: {name: order-config}
+          env:
+            - {name: SERVICE_NAME, value: order-svc}
+            - name: DB_URL
+              value: postgresql+asyncpg://order:order@postgres:5432/orders
+            - {name: PAY_URL, value: "http://payment-stub:18081/pay"}
+          ports:
+            - containerPort: 18080
+          # 存活只看进程，就绪才查数据库：db 挂了不该被重启，只该被摘出流量
+          livenessProbe:
+            httpGet: {path: /healthz, port: 18080}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /readyz, port: 18080}
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-api
+  namespace: order-lab
+spec:
+  type: NodePort
+  selector: {app: order-api}
+  ports:
+    - {name: http, port: 18080, targetPort: 18080, nodePort: 30080}

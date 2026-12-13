@@ -230,6 +230,156 @@ kubectl -n $NS rollout status deploy/order-api --timeout=180s
 
 ---
 
+## 三种形态的查询命令
+
+同一个服务的三种部署形态，查什么、用什么命令不一样。下面按 K8s / Docker / 本地进程分别列。
+
+### K8s（order-lab）
+
+```bash
+NS=order-lab
+
+# 总览：Pod、状态、重启次数、所在节点、IP
+kubectl -n $NS get pods -o wide
+kubectl -n $NS get pods --show-labels                    # 看标签（selector 依据）
+kubectl -n $NS get deploy,svc,pods,cm -o wide             # 一次看全
+kubectl -n $NS get all
+
+# 按标签过滤（与服务注册时的 label_selector 一致）
+kubectl -n $NS get pods -l app=order-api
+kubectl -n $NS get pods -l app=order-api -o name
+kubectl -n $NS get pods -l app=order-api -o jsonpath='{.items[*].status.podIP}'
+
+# 日志（等价于平台采集做的事）
+kubectl -n $NS logs -l app=order-api --tail=50
+kubectl -n $NS logs -l app=order-api --tail=200 | grep -c ERROR     # ERROR 计数
+kubectl -n $NS logs -l app=order-api -f                            # 实时跟
+kubectl -n $NS logs -l app=order-api --previous --tail=30          # 上一个容器（崩溃后排障）
+kubectl -n $NS logs deploy/order-api -c wait-postgres              # initContainer 日志
+
+# 详情 / 事件（重启、探针失败、调度失败都在这）
+kubectl -n $NS describe pod -l app=order-api
+kubectl -n $NS describe deploy order-api
+kubectl -n $NS get events --sort-by=.lastTimestamp | tail -15
+
+# 运行状态
+kubectl -n $NS get pods -l app=order-api \
+  -o custom-columns=NAME:.metadata.name,READY:.status.containerStatuses[0].ready,\
+RESTARTS:.status.containerStatuses[0].restartCount,PHASE:.status.phase
+kubectl -n $NS rollout status deploy/order-api
+kubectl -n $NS top pod -l app=order-api       # 需要 metrics-server，没有会报 unavailable
+
+# 服务暴露与连通性
+kubectl -n $NS get svc -o wide
+kubectl -n $NS get endpoints order-api
+curl -s http://172.27.222.44:30180/readyz
+curl -s http://172.27.222.44:30181/healthz
+curl -s http://172.27.222.44:30180/metrics | head -20
+
+# 进容器看现场
+kubectl -n $NS exec -it deploy/order-api -- sh
+kubectl -n $NS exec deploy/order-api -- env | grep -E 'DB_|PAY_|LOG_'
+kubectl -n $NS exec deploy/postgres -- psql -U order -d orders -c '\dt'
+kubectl -n $NS exec deploy/postgres -- psql -U order -d orders \
+  -c "select sku,qty,reserved from inventory;"
+kubectl -n $NS exec deploy/postgres -- psql -U order -d orders \
+  -c "select status,count(*) from orders group by status;"
+kubectl -n $NS exec deploy/postgres -- psql -U order -d orders \
+  -c "select pid,wait_event_type,wait_event,state,query from pg_stat_activity where datname='orders';"
+
+# 端口转发（不想用 NodePort 时）
+kubectl -n $NS port-forward svc/order-api 18080:18080
+
+# 配置与镜像
+kubectl -n $NS get cm order-config -o yaml
+kubectl -n $NS get deploy order-api -o jsonpath='{.spec.template.spec.containers[*].image}'
+```
+
+### Docker
+
+```bash
+# 容器列表 / 状态
+docker ps                                        # 运行中
+docker ps -a --filter name=order                  # 含已退出的
+docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+
+# 日志（生产上等价于 kubectl logs）
+docker logs order-api --tail 50
+docker logs order-api --tail 200 2>&1 | grep -c ERROR
+docker logs -f order-api
+docker logs order-api --since 10m
+
+# 详情：端口映射、IP、状态、健康检查、重启次数
+docker inspect order-api | head -40
+docker inspect --format '{{.State.Status}} {{.State.Health.Status}} restarts={{.RestartCount}}' order-api
+docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' order-api
+docker port order-api                           # 端口映射
+docker stats --no-stream order-api              # CPU/内存/网络
+docker top order-api                             # 容器内进程
+
+# 进容器
+docker exec -it order-api sh
+docker exec order-api env | grep -E 'DB_|PAY_'
+docker exec order-api python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:18080/readyz').read().decode())"
+
+# 探活（从宿主访问映射端口）
+curl -s localhost:18080/readyz
+curl -s localhost:18081/healthz
+curl -s localhost:18080/metrics | grep -E 'db_pool_timeouts_total|orders_total'
+
+# compose 形态
+docker compose ps
+docker compose logs --tail=50 api
+docker compose --profile pg ps                  # 带 Postgres 时
+docker compose exec api sh
+```
+
+### 本地进程（conda 环境直跑）
+
+```bash
+# 进程：谁在跑、占哪个端口、被谁监听
+ps -ef | grep -E 'uvicorn|payment_stub' | grep -v grep
+pgrep -af 'uvicorn app.main:app'
+pgrep -af 'payment_stub'
+ss -lntp | grep -E '18080|18081'
+
+# 日志（run-local.sh 把 stdout 落盘）
+tail -f logs/order-api.log
+tail -n 200 logs/order-api.log | grep -c ERROR
+tail -n 200 logs/order-api.log | grep ERROR | tail -5
+grep -c 'event=db_pool_timeout' logs/order-api.log
+
+# 探活与指标
+curl -s localhost:18080/readyz
+curl -s localhost:18080/metrics | grep -E 'orders_total|db_pool'
+
+# 进程详情与环境
+ls -l /proc/$(pgrep -f 'uvicorn app.main:app' | head -1)/cwd
+tr '\0' '\n' < /proc/$(pgrep -f 'uvicorn app.main:app' | head -1)/environ | grep -E 'DB_|PAY_'
+
+# SQLite 现场（本地形态的库）
+sqlite3 data/order.db '.tables'
+sqlite3 data/order.db 'select sku,qty,reserved from inventory;'
+sqlite3 data/order.db 'select status,count(*) from orders group by status;'
+sqlite3 data/order.db 'PRAGMA journal_mode;'
+
+# 收尾：停服务
+pkill -f 'uvicorn app.main:app'
+pkill -f 'payment_stub'
+```
+
+### 三种形态对照
+
+| 关注点 | K8s | Docker | 本地 |
+|---|---|---|---|
+| 进程/副本 | `kubectl get pods` | `docker ps` | `ps -ef` / `pgrep` |
+| 日志 | `kubectl logs` | `docker logs` | `tail logs/*.log` |
+| 重启次数 | `RESTARTS` 列 | `RestartCount` | 无（进程退出即没了） |
+| 端口 | `get svc` / NodePort | `docker port` | `ss -lntp` |
+| 环境变量 | `exec -- env` | `exec env` | `/proc/<pid>/environ` |
+| 数据库现场 | `exec deploy/postgres -- psql` | `exec order-pg psql` | `sqlite3 data/order.db` |
+| 连接池参数 | ConfigMap `order-config` | compose `environment` | `deploy/env.example` |
+
 ## 巡检检出须知
 
 1. **只看日志尾部 200 行**。灌太多正常日志会把 ERROR 顶出窗口，演练后尽快巡检。

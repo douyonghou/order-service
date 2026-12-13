@@ -1,12 +1,14 @@
 """健康与观测接口。
 
 /healthz 只证明进程活着；/readyz 才查依赖（数据库），供 k8s 探针区分。
+/metrics 输出 Prometheus 文本格式，只反映真实发生的事件。
 """
 from __future__ import annotations
 
 from typing import Any, Dict
 
 from fastapi import APIRouter, Request
+from fastapi.responses import PlainTextResponse
 
 from app.infrastructure.db import health_check
 
@@ -26,7 +28,13 @@ async def readyz(request: Request) -> Dict[str, Any]:
         "status": "ready",
         "backend": ctx.settings.backend,
         "pool_mode": ctx.settings.pool_mode,
+        "faults": ctx.faults.as_dict(),
     }
+
+
+@router.get("/metrics", response_class=PlainTextResponse)
+async def metrics(request: Request) -> str:
+    return request.app.state.context.metrics.render()
 
 
 @router.get("/api/inventory/{sku}")

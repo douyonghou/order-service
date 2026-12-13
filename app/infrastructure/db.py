@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from sqlalchemy import (
-    Column, Integer, MetaData, String, Table, Text, select, text,
+    Column, Integer, MetaData, String, Table, Text, event, select, text,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -62,7 +62,18 @@ def create_engine(settings: Settings) -> AsyncEngine:
             pool_timeout=settings.pool_timeout,
             pool_pre_ping=True,
         )
+    else:
+        # sqlite：全局写锁。connect_args 的 timeout 不一定生效，
+        # 真正起作用的是每条连接上的 PRAGMA busy_timeout（见下方事件监听）
+        kwargs["connect_args"] = {"timeout": 5}
     engine = create_async_engine(settings.db_url, **kwargs)
+    if settings.backend == "sqlite":
+        # 每条连接都设 busy_timeout，避免并发写直接抛 "database is locked"
+        @event.listens_for(engine.sync_engine, "connect")
+        def _set_sqlite_pragma(dbapi_connection, _record):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA busy_timeout=8000")
+            cursor.close()
     logger.info(
         "event=engine_ready backend=%s pool_mode=%s pool_size=%s max_overflow=%s pool_timeout=%ss",
         settings.backend, settings.pool_mode, settings.pool_size,
@@ -73,6 +84,9 @@ def create_engine(settings: Settings) -> AsyncEngine:
 
 async def init_schema(engine: AsyncEngine, settings: Settings) -> None:
     async with engine.begin() as conn:
+        if settings.backend == "sqlite":
+            # WAL：允许读与读并发，写仍然串行（SQLite 的真实上限）
+            await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
         await conn.run_sync(metadata.create_all)
         for sku, qty in settings.seed_stock.items():
             exists = (
@@ -98,16 +112,21 @@ class _SemaphoreGuard:
 
     mode = "simulated"
 
-    def __init__(self, limit: int, timeout: float) -> None:
+    def __init__(self, limit: int, timeout: float, metrics=None) -> None:
         self._sem = asyncio.Semaphore(max(1, limit))
         self._timeout = timeout
         self._limit = max(1, limit)
+        self._metrics = metrics
 
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[None]:
         try:
             await asyncio.wait_for(self._sem.acquire(), timeout=self._timeout)
         except asyncio.TimeoutError:
+            if self._metrics:
+                self._metrics.inc(
+                    "db_pool_timeouts_total", (("mode", "simulated"),)
+                )
             logger.error(
                 "event=db_pool_timeout mode=simulated limit=%s wait_timeout=%ss",
                 self._limit, self._timeout,
@@ -116,25 +135,42 @@ class _SemaphoreGuard:
                 f"connection pool exhausted after {self._timeout}s",
                 mode="simulated", limit=self._limit,
             ) from None
+        if self._metrics:
+            self._metrics.gauge_inc(
+                "db_pool_inflight", (("mode", "simulated"),), 1.0
+            )
         try:
             yield
         finally:
+            if self._metrics:
+                self._metrics.gauge_inc(
+                    "db_pool_inflight", (("mode", "simulated"),), -1.0
+                )
             self._sem.release()
 
 
 class _PassThroughGuard:
-    """Postgres 模式：池由 SQLAlchemy 真实约束，这里只做透传。"""
+    """Postgres 模式：池由 SQLAlchemy 真实约束，这里只做透传与统计。"""
 
     mode = "real"
 
+    def __init__(self, metrics=None) -> None:
+        self._metrics = metrics
+
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[None]:
-        yield
+        if self._metrics:
+            self._metrics.gauge_inc("db_pool_inflight", (("mode", "real"),), 1.0)
+        try:
+            yield
+        finally:
+            if self._metrics:
+                self._metrics.gauge_inc("db_pool_inflight", (("mode", "real"),), -1.0)
 
 
-def make_guard(settings: Settings):
+def make_guard(settings: Settings, metrics=None):
     if settings.backend == "postgres":
-        return _PassThroughGuard()
+        return _PassThroughGuard(metrics)
     return _SemaphoreGuard(
-        settings.pool_size + settings.max_overflow, settings.pool_timeout
+        settings.pool_size + settings.max_overflow, settings.pool_timeout, metrics
     )

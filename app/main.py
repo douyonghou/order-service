@@ -9,7 +9,7 @@ from typing import AsyncIterator
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app.api import routes_health, routes_orders
+from app.api import routes_admin, routes_health, routes_orders
 from app.composition import build_context
 from app.config import load_settings
 from app.domain.errors import DomainError
@@ -17,6 +17,7 @@ from app.infrastructure.db import create_engine, init_schema
 from app.logging_setup import (
     current_request_id, get_logger, set_request_id, setup_logging,
 )
+from app.observability.metrics import labels
 
 settings = load_settings()
 setup_logging(settings.log_level)
@@ -57,6 +58,12 @@ async def request_context(request: Request, call_next):
         raise
     elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
     response.headers["x-request-id"] = rid
+    context = getattr(request.app.state, "context", None)
+    if context is not None:
+        context.metrics.inc(
+            "http_requests_total",
+            labels(method=request.method, path=request.url.path, status=response.status_code),
+        )
     if settings.log_access:
         logger.info(
             "request_id=%s method=%s path=%s status=%s dur_ms=%s",
@@ -89,3 +96,4 @@ async def _unhandled(_: Request, exc: Exception) -> JSONResponse:
 
 app.include_router(routes_orders.router)
 app.include_router(routes_health.router)
+app.include_router(routes_admin.router)
